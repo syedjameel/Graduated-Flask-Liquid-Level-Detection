@@ -1,107 +1,104 @@
-import numpy as np
-import cv2
-import matplotlib.pyplot as plt
+"""Camera calibration from checkerboard photos (Zhang's method).
+
+Computes the camera matrix and distortion coefficients from a directory of
+checkerboard images, and caches the result to calibration.npz in that
+directory so subsequent runs load instantly.
+"""
+
+import os
 from glob import glob
 
+import cv2
+import numpy as np
 
-def get_calibration_params(images_path, plot_figs=False):
-    # Initializing the variables
-    square_size = 16  # in milli-meter
-    img_mask = f"{images_path}/photo*.jpg"  # Path to the images
-    pattern_size = (9, 6)  # Total Number of squares in rows and columns
-    figsize = (20, 80)  # Plot figure size
+CACHE_FILENAME = "calibration.npz"
 
-    img_names = glob(img_mask)
-    num_images = len(img_names)
+
+def get_calibration_params(images_path, plot_figs=False, recalibrate=False,
+                           square_size=16, pattern_size=(9, 6)):
+    """Return (rms, camera_matrix, dist_coefs, rvecs, tvecs).
+
+    square_size is the checkerboard square edge in mm; pattern_size is the
+    number of inner corners per row and column.
+    """
+    cache_path = os.path.join(images_path, CACHE_FILENAME)
+    if not recalibrate and os.path.exists(cache_path):
+        cached = np.load(cache_path)
+        print(f"Loaded cached calibration from {cache_path}")
+        return (float(cached["rms"]), cached["camera_matrix"], cached["dist_coefs"],
+                cached["rvecs"], cached["tvecs"])
+
+    img_names = sorted(glob(f"{images_path}/photo*.jpg"))
+    if not img_names:
+        raise FileNotFoundError(
+            f"No calibration images found matching {images_path}/photo*.jpg")
 
     pattern_points = np.zeros((np.prod(pattern_size), 3), np.float32)
     pattern_points[:, :2] = np.indices(pattern_size).T.reshape(-1, 2)
     pattern_points *= square_size
+
     obj_points = []
     img_points = []
     h, w = cv2.imread(img_names[0]).shape[:2]
+    print(f"Calibrating from {len(img_names)} images of size {w}x{h}...")
 
-    print(f"Image size (Height*Width) = ({h}*{w})")
-
-    if plot_figs:
-        plt.figure(figsize=figsize)
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
 
-    for i, fn in enumerate(img_names):
-        print("processing %s... " % fn)
+    for fn in img_names:
         imgBGR = cv2.imread(fn)
-
         if imgBGR is None:
-            print("Failed to load", fn)
+            print(f"  {fn}: failed to load, skipping")
             continue
 
-        imgRGB = cv2.cvtColor(imgBGR, cv2.COLOR_BGR2RGB)
-        img = cv2.cvtColor(imgRGB, cv2.COLOR_BGR2GRAY)
-
-        # Finds the positions of internal corners of the chessboard.
-        # image	Source chessboard view. It must be an 8-bit grayscale or color image.
-        # patternSize	Number of inner corners per a chessboard row and column.
-        # corners	Output array of detected corners.
-
-        found, corners = cv2.findChessboardCorners(img, pattern_size)
-
+        gray = cv2.cvtColor(imgBGR, cv2.COLOR_BGR2GRAY)
+        found, corners = cv2.findChessboardCorners(gray, pattern_size)
         if not found:
-            print("chessboard not found")
+            print(f"  {fn}: checkerboard not found, skipping")
             continue
-        # refining pixel coordinates for given 2d points.
-        corners2 = cv2.cornerSubPix(img, corners, (5, 5), (-1, -1), criteria)
 
-        # Draw and display the corners
-
-        img_w_corners = cv2.drawChessboardCorners(imgRGB, pattern_size, corners2, found)
-        if plot_figs:
-            plt.plot()
-            plt.imshow(img_w_corners)
-            plt.show()
-
-        print(f"{fn}... OK")
+        corners2 = cv2.cornerSubPix(gray, corners, (5, 5), (-1, -1), criteria)
         img_points.append(corners2)
         obj_points.append(pattern_points)
+        print(f"  {fn}: OK")
 
-    # calculate camera distortion
-    rms, camera_matrix, dist_coefs, _rvecs, _tvecs = cv2.calibrateCamera(obj_points, img_points, (w, h), None, None)
+        if plot_figs:
+            import matplotlib.pyplot as plt
+            imgRGB = cv2.cvtColor(imgBGR, cv2.COLOR_BGR2RGB)
+            plt.imshow(cv2.drawChessboardCorners(imgRGB, pattern_size, corners2, found))
+            plt.show()
 
-    print("\nRMS:", rms)
-    print("camera matrix:\n", camera_matrix)
-    print("distortion coefficients: ", dist_coefs.ravel())
+    if not obj_points:
+        raise RuntimeError(f"Checkerboard {pattern_size} not detected in any image in {images_path}")
+
+    rms, camera_matrix, dist_coefs, rvecs, tvecs = cv2.calibrateCamera(
+        obj_points, img_points, (w, h), None, None)
+
+    print("RMS:", rms)
+    print("Camera matrix:\n", camera_matrix)
+    print("Distortion coefficients:", dist_coefs.ravel())
 
     mean_error = 0
     for i in range(len(obj_points)):
-        imgpoints2 = cv2.projectPoints(obj_points[i], _rvecs[i], _tvecs[i], camera_matrix, dist_coefs)[0]
-        error = cv2.norm(img_points[i].reshape(-1, 1, 2), imgpoints2, cv2.NORM_L2) / len(imgpoints2)
-        mean_error += error
+        imgpoints2 = cv2.projectPoints(obj_points[i], rvecs[i], tvecs[i],
+                                       camera_matrix, dist_coefs)[0]
+        mean_error += cv2.norm(img_points[i].reshape(-1, 1, 2), imgpoints2,
+                               cv2.NORM_L2) / len(imgpoints2)
+    print("Mean reprojection error:", mean_error / len(obj_points))
 
-    print("total error: {}".format(mean_error / len(obj_points)))
+    np.savez(cache_path, rms=rms, camera_matrix=camera_matrix,
+             dist_coefs=dist_coefs, rvecs=np.array(rvecs), tvecs=np.array(tvecs))
+    print(f"Saved calibration to {cache_path}")
 
-    # undistort the image with the calibration
-    # plt.figure(figsize=figsize)
     if plot_figs:
-        for i, fn in enumerate(img_names):
-
-            imgBGR = cv2.imread(fn)
-            imgRGB = cv2.cvtColor(imgBGR, cv2.COLOR_BGR2RGB)
-
-            dst = cv2.undistort(imgRGB, camera_matrix, dist_coefs)
-
-            if i < 12:
-                plt.subplot(4, 3, i + 1)
-                plt.imshow(dst)
+        import matplotlib.pyplot as plt
+        for i, fn in enumerate(img_names[:12]):
+            imgRGB = cv2.cvtColor(cv2.imread(fn), cv2.COLOR_BGR2RGB)
+            plt.subplot(4, 3, i + 1)
+            plt.imshow(cv2.undistort(imgRGB, camera_matrix, dist_coefs))
         plt.show()
-    print("Done")
 
-    return rms, camera_matrix, dist_coefs, _rvecs, _tvecs
+    return rms, camera_matrix, dist_coefs, rvecs, tvecs
 
 
 if __name__ == "__main__":
-
-    # get the calibration params
-    rms, camera_matrix, dist_coefs, _rvecs, _tvecs = get_calibration_params(images_path="chess-board-imgs", plot_figs=True)
-
-
-
-
+    get_calibration_params(images_path="realsense-imgs", plot_figs=True, recalibrate=True)
